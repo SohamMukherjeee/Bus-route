@@ -1,45 +1,62 @@
-from routing.paths import find_all_paths
-from routing.direct import find_direct_routes
-
-source = "Airport"
-destination = "Airport"
-if source is None or destination is None:
-    print("Source and destination must be provided.")
-    exit(1)
-    
-if source == destination:
-    print("Source and destination are the same. No routes needed.")
-    exit(0)
-
-direct_routes = find_direct_routes(source, destination)
-
-if direct_routes:
-    print(f"Found {len(direct_routes)} direct routes\n")
-
-    for i, route in enumerate(direct_routes, 1):
-        print(f"DIRECT ROUTE {i}: {source} --> {destination} (Bus: {route})")
-else:
-    print("No direct routes found.")
-    paths = find_all_paths(
-        source,
-        destination,
-        max_transfers=3
-    )
+from app.graph import route_graph
+from langgraph.types import Command
 
 
-    print(f"Found {len(paths)} paths\n")
+config = {
+    "configurable": {
+        "thread_id": "bus_user_1"
+    }
+}
 
 
-    for i, path in enumerate(paths, 1):
+first_query = True
 
-        print(f"PATH {i}")
+while True:
 
-        for step in path:
+    query = input("You: ")
 
-            print(
-                f"{step['from']} "
-                f"-- {step['bus']} --> "
-                f"{step['to']}"
-            )
+    if query.lower() in {"exit", "quit"}:
+        break
 
-        print()
+    if first_query:
+
+        result = route_graph.invoke(
+            {
+                "user_query": query,
+                "source": "",
+                "destination": "",
+                "last_destination": "",
+                "routes": [],
+                "answer": "",
+                "confidence": "",
+                "suggestions": [],
+                "awaiting_clarification": False
+            },
+            config=config
+        )
+
+        first_query = False
+
+    else:
+
+        result = route_graph.invoke(
+            {
+                "user_query": query
+            },
+            config=config
+        )
+
+    if "__interrupt__" in result:
+
+        interrupt_data = result["__interrupt__"][0]
+
+        print("\n" + interrupt_data.value)
+
+        selection = input("You: ")
+
+        result = route_graph.invoke(
+            Command(resume=selection),
+            config=config
+        )
+
+    print("\n" + result["answer"])
