@@ -30,7 +30,10 @@ while True:
                 "answer": "",
                 "confidence": "",
                 "suggestions": [],
-                "awaiting_clarification": False
+                "awaiting_clarification": False,
+                "query_valid": True,
+                "intent": ""
+
             },
             config=config
         )

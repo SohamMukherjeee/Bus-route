@@ -31,6 +31,9 @@ class RouteState(TypedDict):
     confidence: str
     suggestions: list
     awaiting_clarification: bool
+    query_valid: bool
+    intent: str
+
 # -----------------------------
 # LLM structured output
 # -----------------------------
@@ -39,6 +42,10 @@ class LocationExtraction(BaseModel):
     source: str = Field(description="Starting bus stop")
     destination: str = Field(description="Destination bus stop")
 
+class IntentDetection(BaseModel):
+    intent: str = Field(
+        description="The user's intent: route, greeting, thanks, goodbye, or other"
+    )
 
 llm = ChatOpenAI(
     model="gpt-4o-mini",
@@ -46,6 +53,34 @@ llm = ChatOpenAI(
 )
 
 extractor = llm.with_structured_output(LocationExtraction)
+intent_llm = llm.with_structured_output(IntentDetection)
+
+## will checke the intent of the query, if it is not a route query, will return a message to the user
+def detect_intent(state: RouteState):
+    query = state["user_query"].strip()
+
+    result = intent_llm.invoke(
+        f"""
+Classify the user's message into exactly one of these intents:
+
+- route: User wants to travel from one location to another.
+- greeting: User is saying hello or starting a conversation.
+- thanks: User is thanking the assistant.
+- goodbye: User wants to end the conversation.
+- other: Anything else.
+
+User message:
+{query}
+"""
+    )
+
+    intent = result.intent.lower().strip()
+
+    if intent not in {"route", "greeting", "thanks", "goodbye", "other"}:
+        intent = "other"
+
+    return {"intent": intent}
+
 # -----------------------------
 # will check if the location proper or not
 # -----------------------------
@@ -144,28 +179,48 @@ def resolve_stops(state: RouteState):
 # -----------------------------
 # Node 1: Extract locations
 # -----------------------------
-
 def extract_locations(state: RouteState):
 
     response = extractor.invoke(
         f"""
         Extract the source and destination bus stops from this query.
 
-        Current query:
+        User query:
         {state["user_query"]}
+
+        Examples:
+
+        "How do I go from Badartala to Mukundapur?"
+        source = Badartala
+        destination = Mukundapur
+
+        "I want to go from Mukundapur to Badartala"
+        source = Mukundapur
+        destination = Badartala
+
+        "Mukundapur from Badartala"
+        source = Badartala
+        destination = Mukundapur
+
+        "What about from there to Jadavpur?"
+        source = there
+        destination = Jadavpur
+
+        If the query is not asking for a journey between
+        two locations, return empty strings.
 
         Do not invent locations.
         """
     )
 
-    source = response.source
-    destination = response.destination
+    source = response.source.strip()
+    destination = response.destination.strip()
 
     query = state["user_query"].lower()
 
-    # Resolve conversational reference
+    # Resolve "there"
     if (
-        any(word in query for word in [
+        any(phrase in query for phrase in [
             "from there",
             "there to",
             "from that place",
@@ -175,9 +230,24 @@ def extract_locations(state: RouteState):
     ):
         source = state["last_destination"]
 
+    # Not a route query
+    if not source or not destination:
+
+        return {
+            "source": "",
+            "destination": "",
+            "query_valid": False,
+            "answer": (
+                "I can help you find bus routes. "
+                "Please provide a starting point and destination."
+            )
+        }
+
     return {
         "source": source,
-        "destination": destination
+        "destination": destination,
+        "query_valid": True,
+        "answer": ""
     }
 
 # -----------------------------
@@ -187,6 +257,7 @@ def extract_locations(state: RouteState):
 # -----------------------------
 # Node 2: Search direct routes
 # -----------------------------
+
 
 def direct_search(state: RouteState):
 
@@ -218,7 +289,6 @@ def all_paths_search(state: RouteState):
 # -----------------------------
 # Conditional routing [if no direct routes found]
 # -----------------------------
-
 def route_decision(state: RouteState):
 
     if state["routes"]:
@@ -237,6 +307,35 @@ def no_route(state: RouteState):
             f"{state['source']} to {state['destination']}."
         )
     }
+
+#-----------------------------
+# Validate query
+#-----------------------------
+def validate_query(state: RouteState):
+
+    query = state["user_query"].strip()
+
+    if not query:
+        return {
+            "answer": (
+                "Please enter a bus route query, "
+                "for example: "
+                "'How do I go from Badartala to Mukundapur?'"
+            ),
+            "query_valid": False
+        }
+
+    return {
+        "query_valid": True
+    }
+
+def query_decision(state: RouteState):
+
+    if state["query_valid"]:
+        return "valid_query"
+
+    return "invalid_query"
+
 # -----------------------------
 # Conditional routing [if no routes found]
 # -----------------------------
@@ -293,11 +392,13 @@ def stop_decision(state: RouteState):
 
     return "invalid"
 
-def clarification_selected(state: RouteState):
+def extraction_decision(state: RouteState):
 
-    return {
-        "confidence": "high"
-    }
+    if state["query_valid"]:
+        return "valid"
+
+    return "invalid"
+
 
 # -----------------------------
 # Node 4: Generate final answer
@@ -341,6 +442,41 @@ def generate_answer(state: RouteState):
         "last_destination": destination
     }
 
+#-----------------------------
+# Related to intention detection
+#-----------------------------
+def intent_decision(state: RouteState):
+    return state["intent"]
+
+def greeting(state: RouteState):
+    return {
+        "answer": (
+            "Hello! I can help you find bus routes. "
+            "Tell me your starting point and destination."
+        )
+    }
+
+
+def thanks(state: RouteState):
+    return {
+        "answer": "You're welcome! Safe travels."
+    }
+
+
+def goodbye(state: RouteState):
+    return {
+        "answer": "Goodbye! Safe travels."
+    }
+
+
+def other(state: RouteState):
+    return {
+        "answer": (
+            "I can help you find bus routes. "
+            "Please provide a starting point and destination."
+        )
+    }
+
 # -----------------------------
 # Build LangGraph
 # -----------------------------
@@ -350,6 +486,10 @@ builder = StateGraph(RouteState)
 builder.add_node(
     "extract_locations",
     extract_locations
+)
+builder.add_node(
+    "validate_query",
+    validate_query
 )
 builder.add_node("resolve_stops", 
                  resolve_stops
@@ -373,20 +513,51 @@ builder.add_node(
     "no_route",
     no_route
 )
+builder.add_node("detect_intent", detect_intent)
+builder.add_node("greeting", greeting)
+builder.add_node("thanks", thanks)
+builder.add_node("goodbye", goodbye)
+builder.add_node("other", other)
 
 ## Start building the graph
 
 
 builder.add_edge(
     START,
-    "extract_locations"
+    "validate_query"
 )
+builder.add_conditional_edges(
+    "validate_query",
+    query_decision,
+    {
+        "valid_query": "detect_intent",
+        "invalid_query": END
+    }
+)
+builder.add_conditional_edges(
+    "detect_intent",
+    intent_decision,
+    {
+        "route": "extract_locations",
+        "greeting": "greeting",
+        "thanks": "thanks",
+        "goodbye": "goodbye",
+        "other": "other"
+    }
+)
+builder.add_edge("greeting", END)
+builder.add_edge("thanks", END)
+builder.add_edge("goodbye", END)
+builder.add_edge("other", END)
 
-builder.add_edge(
+builder.add_conditional_edges(
     "extract_locations",
-    "resolve_stops"
+    extraction_decision,
+    {
+        "valid": "resolve_stops",
+        "invalid": END
+    }
 )
-
 builder.add_conditional_edges(
     "resolve_stops",
     stop_decision,
